@@ -1,5 +1,8 @@
 ## Changelog
 
+2.2.1:
+* Add `apnsId` and `apnsStatus` to responses when APNs returns an `apns-id` header
+
 2.2.0:
 * Proxy support (#163)
 * Updated dependencies

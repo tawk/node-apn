@@ -80,6 +80,8 @@ interface Aps {
 
 export interface ResponseSent {
   device: string;
+  apnsId?: string;
+  apnsStatus?: number;
 }
 export interface ResponseFailure {
   device: string;
@@ -89,6 +91,8 @@ export interface ResponseFailure {
     reason: string;
     timestamp?: string;
   };
+  apnsId?: string;
+  apnsStatus?: number;
 }
 
 export interface Responses {
