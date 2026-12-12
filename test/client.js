@@ -11,7 +11,7 @@ function builtNotification() {
   };
 }
 
-function FakeStream(deviceId, statusCode, response) {
+function FakeStream(deviceId, statusCode, response, responseHeaders) {
   const fakeStream = new stream.Transform({
     transform: sinon.spy(function(chunk, encoding, callback) {
       expect(this.headers).to.be.calledOnce;
@@ -19,9 +19,9 @@ function FakeStream(deviceId, statusCode, response) {
       const headers = this.headers.firstCall.args[0];
       expect(headers[":path"].substring(10)).to.equal(deviceId);
 
-      this.emit("headers", {
+      this.emit("headers", Object.assign({
         ":status": statusCode
-      });
+      }, responseHeaders));
       callback(null, Buffer.from(JSON.stringify(response) || ""));
     })
   });
@@ -208,6 +208,24 @@ describe("Client", function () {
         });
       });
 
+      context("response is followed by trailers", function () {
+        it("resolves with the status and APNs ID of the response headers", function () {
+          const client = new Client( { address: "testapi" } );
+          fakes.stream = new stream.Transform({
+            transform: function(chunk, encoding, callback) {
+              this.emit("headers", { ":status": "200", "apns-id": "123e4567-e89b-12d3-a456-426655440000" });
+              this.emit("headers", { "x-trailer": "1" });
+              callback();
+            }
+          });
+          fakes.stream.headers = sinon.stub();
+          fakes.endpointManager.getStream.onCall(0).returns(fakes.stream);
+
+          return expect(client.write(builtNotification(), "abcd1234"))
+            .to.eventually.deep.equal({ device: "abcd1234", apnsId: "123e4567-e89b-12d3-a456-426655440000", apnsStatus: 200 });
+        });
+      });
+
       context("error occurs", function () {
         let promise;
 
@@ -225,6 +243,21 @@ describe("Client", function () {
             return expect(promise).to.eventually.deep.equal({ status: "400", device: "abcd1234", response: { reason: "BadDeviceToken" }});
           });
         })
+
+        context("response without a body", function () {
+          it("resolves with the device token, an error and the APNs ID", function () {
+            const client = new Client( { address: "testapi" } );
+
+            fakes.stream = new FakeStream("abcd1234", "400", undefined, { "apns-id": "123e4567-e89b-12d3-a456-426655440000" });
+            fakes.endpointManager.getStream.onCall(0).returns(fakes.stream);
+
+            return client.write(builtNotification(), "abcd1234").then( (response) => {
+              expect(response).to.have.all.keys("device", "error", "apnsId", "apnsStatus");
+              expect(response).to.include({ device: "abcd1234", apnsId: "123e4567-e89b-12d3-a456-426655440000", apnsStatus: 400 });
+              expect(response.error).to.match(/stream ended unexpectedly/);
+            });
+          });
+        });
 
         context("ExpiredProviderToken", function () {
           beforeEach(function () {
@@ -257,7 +290,7 @@ describe("Client", function () {
 
         it("resolves with an object containing an error", function () {
           return promise.then( (response) => {
-            expect(response).to.have.property("error");
+            expect(response).to.have.all.keys("device", "error");
             expect(response.error).to.be.an.instanceOf(Error);
             expect(response.error).to.match(/stream ended unexpectedly/);
           });
@@ -274,7 +307,7 @@ describe("Client", function () {
           });
           fakes.stream.headers = sinon.stub();
 
-          fakes.secondStream = FakeStream("abcd1234", "200");
+          fakes.secondStream = FakeStream("abcd1234", "200", undefined, { "apns-id": "123e4567-e89b-12d3-a456-426655440001" });
 
           fakes.endpointManager.getStream.onCall(0).returns(fakes.stream);
           fakes.endpointManager.getStream.onCall(1).returns(fakes.secondStream);
@@ -294,7 +327,7 @@ describe("Client", function () {
         });
 
         it("fulfills the promise", function () {
-          return expect(promise).to.eventually.deep.equal({ device: "abcd1234"  });
+          return expect(promise).to.eventually.deep.equal({ device: "abcd1234", apnsId: "123e4567-e89b-12d3-a456-426655440001", apnsStatus: 200 });
         });
       });
 
@@ -324,6 +357,7 @@ describe("Client", function () {
 
           it("resolves with an object containing a wrapped error", function () {
             return promise.then( (response) => {
+              expect(response).to.have.all.keys("device", "error");
               expect(response.error).to.be.an.instanceOf(Error);
               expect(response.error).to.match(/apn write failed/);
               expect(response.error.cause()).to.be.an.instanceOf(Error).and.match(/stream error/);
@@ -339,6 +373,18 @@ describe("Client", function () {
                 expect(response.error).to.to.be.an.instanceOf(Error);
                 expect(response.error).to.match(/apn write failed/);
                 expect(response.error).to.match(/stream error/);
+            });
+          });
+        });
+
+        context("after the response headers", function () {
+          it("resolves with the device token, an error and the APNs ID", function () {
+            fakes.stream.emit("headers", { ":status": "200", "apns-id": "123e4567-e89b-12d3-a456-426655440000" });
+            fakes.stream.emit("error", new Error("stream error"));
+            return promise.then( (response) => {
+              expect(response).to.have.all.keys("device", "error", "apnsId", "apnsStatus");
+              expect(response).to.include({ device: "abcd1234", apnsId: "123e4567-e89b-12d3-a456-426655440000", apnsStatus: 200 });
+              expect(response.error).to.match(/apn write failed/);
             });
           });
         });
@@ -383,11 +429,11 @@ describe("Client", function () {
 
       beforeEach(function () {
           fakes.streams = [
-            new FakeStream("abcd1234", "200"),
-            new FakeStream("adfe5969", "400", { reason: "MissingTopic" }),
-            new FakeStream("abcd1335", "410", { reason: "BadDeviceToken", timestamp: 123456789 }),
-            new FakeStream("bcfe4433", "200"),
-            new FakeStream("aabbc788", "413", { reason: "PayloadTooLarge" }),
+            new FakeStream("abcd1234", "200", undefined, { "apns-id": "123e4567-e89b-12d3-a456-426655440000" }),
+            new FakeStream("adfe5969", "400", { reason: "MissingTopic" }, { "apns-id": "9C5B8A21-0F3D-4E6A-B7C8-D9E0F1A2B3C4" }),
+            new FakeStream("abcd1335", "410", { reason: "BadDeviceToken", timestamp: 123456789 }, { "apns-id": "not-a-uuid" }),
+            new FakeStream("bcfe4433", "200", undefined, { "apns-id": "" }),
+            new FakeStream("aabbc788", "413", { reason: "PayloadTooLarge" }, { "apns-id": ["123e4567-e89b-12d3-a456-426655440000"] }),
           ];
       });
 
@@ -430,9 +476,9 @@ describe("Client", function () {
 
         it("resolves with the notification outcomes", function () {
           return expect(promises).to.eventually.deep.equal([
-              { device: "abcd1234"},
-              { device: "adfe5969", status: "400", response: { reason: "MissingTopic" } },
-              { device: "abcd1335", status: "410", response: { reason: "BadDeviceToken", timestamp: 123456789 } },
+              { device: "abcd1234", apnsId: "123e4567-e89b-12d3-a456-426655440000", apnsStatus: 200 },
+              { device: "adfe5969", status: "400", response: { reason: "MissingTopic" }, apnsId: "9C5B8A21-0F3D-4E6A-B7C8-D9E0F1A2B3C4", apnsStatus: 400 },
+              { device: "abcd1335", status: "410", response: { reason: "BadDeviceToken", timestamp: 123456789 }, apnsId: "not-a-uuid", apnsStatus: 410 },
               { device: "bcfe4433"},
               { device: "aabbc788", status: "413", response: { reason: "PayloadTooLarge" } },
           ]);
@@ -489,9 +535,9 @@ describe("Client", function () {
 
         it("resolves with the notification reponses", function () {
           return expect(promises).to.eventually.deep.equal([
-              { device: "abcd1234"},
-              { device: "adfe5969", status: "400", response: { reason: "MissingTopic" } },
-              { device: "abcd1335", status: "410", response: { reason: "BadDeviceToken", timestamp: 123456789 } },
+              { device: "abcd1234", apnsId: "123e4567-e89b-12d3-a456-426655440000", apnsStatus: 200 },
+              { device: "adfe5969", status: "400", response: { reason: "MissingTopic" }, apnsId: "9C5B8A21-0F3D-4E6A-B7C8-D9E0F1A2B3C4", apnsStatus: 400 },
+              { device: "abcd1335", status: "410", response: { reason: "BadDeviceToken", timestamp: 123456789 }, apnsId: "not-a-uuid", apnsStatus: 410 },
               { device: "bcfe4433"},
               { device: "aabbc788", status: "413", response: { reason: "PayloadTooLarge" } },
           ]);
@@ -522,14 +568,16 @@ describe("Client", function () {
 
         it("resolves with 1 success", function () {
           return promises.then( response => {
-            expect(response[0]).to.deep.equal({ device: "abcd1234" });
+            expect(response[0]).to.deep.equal({ device: "abcd1234", apnsId: "123e4567-e89b-12d3-a456-426655440000", apnsStatus: 200 });
           });
         });
 
         it("resolves with 2 errors", function () {
           return promises.then( response => {
+            expect(response[1]).to.have.all.keys("device", "error");
             expect(response[1]).to.have.property("device", "adfe5969");
             expect(response[1]).to.have.nested.property("error.message", "endpoint failed");
+            expect(response[2]).to.have.all.keys("device", "error");
             expect(response[2]).to.have.property("device", "abcd1335");
             expect(response[2]).to.have.nested.property("error.message", "endpoint failed");
           })
@@ -596,8 +644,8 @@ describe("Client", function () {
 
         it("resends the notification with a new token", function () {
           fakes.streams = [
-            new FakeStream("adfe5969", "403", { reason: "ExpiredProviderToken" }),
-            new FakeStream("adfe5969", "200"),
+            new FakeStream("adfe5969", "403", { reason: "ExpiredProviderToken" }, { "apns-id": "123e4567-e89b-12d3-a456-426655440000" }),
+            new FakeStream("adfe5969", "200", undefined, { "apns-id": "123e4567-e89b-12d3-a456-426655440001" }),
           ];
 
           fakes.endpointManager.getStream.onCall(0).returns(fakes.streams[0]);
@@ -612,16 +660,17 @@ describe("Client", function () {
             fakes.endpointManager.emit("wakeup");
           }, 1);
 
-          return promise.then(function () {
+          return promise.then(function (response) {
             expect(fakes.streams[0].headers).to.be.calledWithMatch({ authorization: "bearer fake-token" });
             expect(fakes.streams[1].headers).to.be.calledWithMatch({ authorization: "bearer token-1" });
+            expect(response).to.deep.equal({ device: "adfe5969", apnsId: "123e4567-e89b-12d3-a456-426655440001", apnsStatus: 200 });
           });
         });
 
         it("only regenerates the token once per-expiry", function () {
           fakes.streams = [
             new FakeStream("abcd1234", "200"),
-            new FakeStream("adfe5969", "403", { reason: "ExpiredProviderToken" }),
+            new FakeStream("adfe5969", "403", { reason: "ExpiredProviderToken" }, { "apns-id": "123e4567-e89b-12d3-a456-426655440000" }),
             new FakeStream("abcd1335", "403", { reason: "ExpiredProviderToken" }),
             new FakeStream("adfe5969", "400", { reason: "MissingTopic" }),
             new FakeStream("abcd1335", "410", { reason: "BadDeviceToken", timestamp: 123456789 }),
@@ -646,20 +695,25 @@ describe("Client", function () {
             fakes.endpointManager.emit("wakeup");
           }, 1);
 
-          return promises.then(function () {
+          return promises.then(function (responses) {
             expect(fakes.streams[0].headers).to.be.calledWithMatch({ authorization: "bearer fake-token" });
             expect(fakes.streams[1].headers).to.be.calledWithMatch({ authorization: "bearer fake-token" });
             expect(fakes.streams[2].headers).to.be.calledWithMatch({ authorization: "bearer fake-token" });
             expect(fakes.streams[3].headers).to.be.calledWithMatch({ authorization: "bearer token-1" });
             expect(fakes.streams[4].headers).to.be.calledWithMatch({ authorization: "bearer token-1" });
+            expect(responses).to.deep.equal([
+              { device: "abcd1234" },
+              { device: "adfe5969", status: "400", response: { reason: "MissingTopic" } },
+              { device: "abcd1335", status: "410", response: { reason: "BadDeviceToken", timestamp: 123456789 } },
+            ]);
           });
         });
 
         it("abandons sending after 3 ExpiredProviderToken failures", function () {
           fakes.streams = [
-            new FakeStream("adfe5969", "403", { reason: "ExpiredProviderToken" }),
-            new FakeStream("adfe5969", "403", { reason: "ExpiredProviderToken" }),
-            new FakeStream("adfe5969", "403", { reason: "ExpiredProviderToken" }),
+            new FakeStream("adfe5969", "403", { reason: "ExpiredProviderToken" }, { "apns-id": "123e4567-e89b-12d3-a456-426655440000" }),
+            new FakeStream("adfe5969", "403", { reason: "ExpiredProviderToken" }, { "apns-id": "123e4567-e89b-12d3-a456-426655440001" }),
+            new FakeStream("adfe5969", "403", { reason: "ExpiredProviderToken" }, { "apns-id": "123e4567-e89b-12d3-a456-426655440002" }),
           ];
 
           fakes.endpointManager.getStream.onCall(0).returns(fakes.streams[0]);
@@ -668,7 +722,13 @@ describe("Client", function () {
 
           const client = new Client( { address: "testapi", token: fakes.token } );
 
-          return expect(client.write(builtNotification(), "adfe5969")).to.eventually.have.property("status", "403");
+          return expect(client.write(builtNotification(), "adfe5969")).to.eventually.deep.equal({
+            device: "adfe5969",
+            status: "403",
+            response: { reason: "ExpiredProviderToken" },
+            apnsId: "123e4567-e89b-12d3-a456-426655440002",
+            apnsStatus: 403,
+          });
         });
 
         it("regenerate token", function () {
@@ -691,7 +751,7 @@ describe("Client", function () {
         });
 
         it("internal server error", function () {
-          fakes.stream = new FakeStream("abcd1234", "500", { reason: "InternalServerError" });
+          fakes.stream = new FakeStream("abcd1234", "500", { reason: "InternalServerError" }, { "apns-id": "123e4567-e89b-12d3-a456-426655440000" });
           fakes.stream.connection = sinon.stub();
           fakes.stream.connection.close = sinon.stub();
           fakes.endpointManager.getStream.onCall(0).returns(fakes.stream);
@@ -701,7 +761,11 @@ describe("Client", function () {
             token: fakes.token
           });
           
-          return expect(client.write(builtNotification(), "abcd1234")).to.eventually.have.nested.property("error.jse_shortmsg","Error 500, stream ended unexpectedly");
+          return client.write(builtNotification(), "abcd1234").then( (response) => {
+            expect(response).to.have.all.keys("device", "error", "apnsId", "apnsStatus");
+            expect(response).to.include({ device: "abcd1234", apnsId: "123e4567-e89b-12d3-a456-426655440000", apnsStatus: 500 });
+            expect(response).to.have.nested.property("error.jse_shortmsg","Error 500, stream ended unexpectedly");
+          });
         });
       });
     });
